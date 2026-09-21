@@ -1,0 +1,12 @@
+<mujoco>
+  <!-- Explicit demonstration settings, not calibrated robot parameters. -->
+  <worldbody>
+    <body name="leader"><joint name="leader" damping="0.3" armature="0.1" frictionloss="0.02"/></body>
+    <body name="middle"><joint name="middle" damping="0.3" armature="0.1" frictionloss="0.02"/></body>
+    <body name="follower"><joint name="follower" damping="0.3" armature="0.1" frictionloss="0.02"/></body>
+  </worldbody>
+  <equality>
+    <joint name="mimic_middle" solref="0.005 1" solimp="0.99 0.999 0.001 0.5 2"/>
+    <joint name="mimic_follower" solref="0.005 1" solimp="0.99 0.999 0.001 0.5 2"/>
+  </equality>
+</mujoco>

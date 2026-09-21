@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<robot name="mimic_example">
+  <link name="base"/>
+  <link name="leader">
+    <inertial><mass value="1"/><inertia ixx="0.02" iyy="0.03" izz="0.04" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><box size="0.1 0.1 0.3"/></geometry></visual>
+  </link>
+  <joint name="leader" type="revolute">
+    <parent link="base"/><child link="leader"/><axis xyz="0 0 1"/>
+    <limit lower="-2" upper="2" effort="10" velocity="3"/>
+  </joint>
+  <link name="middle">
+    <inertial><mass value="1"/><inertia ixx="0.02" iyy="0.03" izz="0.04" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><box size="0.1 0.1 0.3"/></geometry></visual>
+  </link>
+  <joint name="middle" type="revolute">
+    <parent link="base"/><child link="middle"/><origin xyz="0.4 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2" upper="2" effort="10" velocity="3"/>
+    <mimic joint="leader" multiplier="-0.5" offset="0.2"/>
+  </joint>
+  <link name="follower">
+    <inertial><mass value="1"/><inertia ixx="0.02" iyy="0.03" izz="0.04" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><box size="0.1 0.1 0.3"/></geometry></visual>
+  </link>
+  <joint name="follower" type="revolute">
+    <parent link="base"/><child link="follower"/><origin xyz="0.8 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2" upper="2" effort="10" velocity="3"/>
+    <mimic joint="middle" multiplier="1.25" offset="-0.1"/>
+  </joint>
+</robot>

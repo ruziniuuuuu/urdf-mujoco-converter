@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "urdf-mujoco-converter"
+version = "0.1.0"
+description = "Strict URDF to MJCF conversion with portable mesh assets."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mujoco>=3.11,<3.12",
+  "numpy>=2,<3",
+  "trimesh>=4.6,<5",
+  "scipy>=1.11,<2",
+  "Pillow>=11,<13",
+]
+
+[project.urls]
+Repository = "https://github.com/ruziniuuuuu/urdf-mujoco-converter"
+Documentation = "https://github.com/ruziniuuuuu/urdf-mujoco-converter/blob/main/docs/conversion.md"
+Issues = "https://github.com/ruziniuuuuu/urdf-mujoco-converter/issues"
+
+[project.scripts]
+urdf-mujoco-converter = "urdf_mujoco_converter.cli:main"
+
+[dependency-groups]
+dev = ["ruff>=0.15,<0.16", "pytest>=8,<10"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/urdf_mujoco_converter"]
+
+[tool.ruff]
+line-length = 80
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "D"]
+ignore = ["E501", "D100", "D104", "D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
