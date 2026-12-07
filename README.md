@@ -32,6 +32,9 @@ Each output directory belongs exclusively to one source URDF and is replaced
 only after successful MuJoCo compilation.
 
 OBJ, STL and static GLB are supported. `planar`/`floating` joints are errors.
+GLB metallic/roughness factors and base-color, metallic/roughness, normal and
+occlusion textures are retained as MJCF materials/layers. See the conversion
+contract for unsupported material features and the separate Filament check.
 Nonconvex collisions require explicit `--allow-convex-hull` approximation.
 Native XML supplies explicit simulation settings, actuators and sensors.
 Scenes, root motion and higher-level controllers remain downstream.

@@ -1,5 +1,8 @@
 """Resolve local resources and export portable, single-shape OBJ assets."""
 
+import base64
+import binascii
+import io
 import json
 import struct
 import xml.etree.ElementTree as ET
@@ -64,9 +67,15 @@ class MeshExporter:
         return path
 
     def material(
-        self, rgba: np.ndarray, image: Image.Image | None = None
+        self,
+        rgba: np.ndarray,
+        image: Image.Image | None = None,
+        *,
+        metallic: float | None = None,
+        roughness: float | None = None,
+        layers: dict[str, Image.Image] | None = None,
     ) -> str:
-        """Write basic color and optional PNG texture as an MJCF material."""
+        """Write a basic or metallic-roughness material with portable textures."""
         if (
             rgba.shape != (4,)
             or not np.isfinite(rgba).all()
@@ -76,29 +85,71 @@ class MeshExporter:
             raise ConversionError(
                 "Material RGBA must contain four values in [0, 1]"
             )
-        # Color-only materials are common and inexpensive to reuse.
-        key = tuple(rgba) if image is None else None
+        factors = {"metallic": metallic, "roughness": roughness}
+        for role, value in factors.items():
+            if value is not None and (
+                not np.isfinite(value) or not 0 <= value <= 1
+            ):
+                raise ConversionError(f"Material {role} must be in [0, 1]")
+        if image is not None and layers:
+            raise ConversionError("Material cannot mix texture and layers")
+        # Include PBR factors so same-color plastics and metals stay distinct.
+        key = (
+            (tuple(rgba), metallic, roughness)
+            if image is None and not layers
+            else None
+        )
         if key is not None and key in self.materials:
             return self.materials[key]
         name = f"material_{len(self.asset.findall('material')):04d}"
         attributes = {"name": name, "rgba": fmt(rgba)}
+        attributes.update(
+            {
+                role: fmt([value])
+                for role, value in factors.items()
+                if value is not None
+            }
+        )
         if image is not None:
-            texture = f"texture_{self.texture_count:04d}"
-            self.texture_count += 1
-            folder = self.stage / "textures"
-            folder.mkdir(exist_ok=True)
-            image.convert("RGBA").save(folder / f"{texture}.png")
-            ET.SubElement(
-                self.asset,
-                "texture",
-                name=texture,
-                type="2d",
-                file=f"textures/{texture}.png",
+            # Preserve the legacy RGBA PNG / RGB sampling contract for URDF/MTL.
+            attributes["texture"] = self._texture(
+                image.convert("RGBA"), "auto", nchannel=3
             )
-            attributes["texture"] = texture
-        ET.SubElement(self.asset, "material", attributes)
+        textures = {
+            role: self._texture(image, "sRGB" if role == "rgb" else "linear")
+            for role, image in (layers or {}).items()
+        }
+        node = ET.SubElement(self.asset, "material", attributes)
+        for role, texture in textures.items():
+            ET.SubElement(node, "layer", role=role, texture=texture)
         if key is not None:
             self.materials[key] = name
+        return name
+
+    def _texture(
+        self,
+        image: Image.Image,
+        colorspace: str,
+        *,
+        nchannel: int | None = None,
+    ) -> str:
+        """Save a PNG with explicit channel count and color interpretation."""
+        name = f"texture_{self.texture_count:04d}"
+        self.texture_count += 1
+        folder = self.stage / "textures"
+        folder.mkdir(exist_ok=True)
+        image.save(folder / f"{name}.png")
+        ET.SubElement(
+            self.asset,
+            "texture",
+            name=name,
+            type="2d",
+            file=f"textures/{name}.png",
+            nchannel=str(
+                nchannel if nchannel is not None else len(image.getbands())
+            ),
+            colorspace=colorspace,
+        )
         return name
 
     def urdf_material(self, material: ET.Element) -> str:
@@ -175,11 +226,14 @@ class MeshExporter:
         result = []
         for node_name in sorted(scene.graph.nodes_geometry):
             transform, geometry_name = scene.graph[node_name]
-            mesh = scene.geometry[geometry_name].copy()
+            mesh = scene.geometry[geometry_name]
             if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.faces):
                 raise ConversionError(
                     f"{path}: expected nonempty triangle geometry"
                 )
+            # Imported vertex normals live in trimesh's cache. A default copy
+            # discards them and subsequently recomputes different smooth normals.
+            mesh = mesh.copy(include_cache=True)
             matrix = np.diag([*scale, 1.0]) @ transform
             try:
                 normals = mesh.vertex_normals @ np.linalg.inv(matrix[:3, :3])
@@ -288,6 +342,12 @@ class MeshExporter:
                 document = json.loads(stream.read(length))
             except (ValueError, UnicodeError) as exc:
                 raise ConversionError(f"{path}: invalid GLB JSON") from exc
+            chunk = stream.read(8)
+            binary = b""
+            if len(chunk) == 8:
+                size, kind = struct.unpack("<II", chunk)
+                if kind == 0x004E4942:
+                    binary = stream.read(size)
         if (
             document.get("skins")
             or document.get("animations")
@@ -304,14 +364,72 @@ class MeshExporter:
             raise ConversionError(
                 f"{path}: required GLB extensions are unsupported: {document['extensionsRequired']}"
             )
+        images = set()
         for material in document.get("materials", []):
-            texture = material.get("pbrMetallicRoughness", {}).get(
-                "baseColorTexture", {}
-            )
-            if texture.get("texCoord", 0) != 0 or texture.get("extensions"):
-                raise ConversionError(
-                    f"{path}: base color texture requires unsupported UV coordinates or transforms"
+            pbr = material.get("pbrMetallicRoughness", {})
+            for role in ("metallicFactor", "roughnessFactor"):
+                value = pbr.get(role, 1.0)
+                if (
+                    not isinstance(value, (int, float))
+                    or not np.isfinite(value)
+                    or not 0 <= value <= 1
+                ):
+                    raise ConversionError(f"{path}: {role} must be in [0, 1]")
+            for role, texture in {**material, **pbr}.items():
+                if not role.endswith("Texture") or not isinstance(
+                    texture, dict
+                ):
+                    continue
+                if texture.get("texCoord", 0) != 0 or texture.get("extensions"):
+                    raise ConversionError(
+                        f"{path}: {role} requires unsupported UV coordinates or transforms"
+                    )
+                for parameter in ("scale", "strength"):
+                    if texture.get(parameter, 1.0) != 1.0:
+                        raise ConversionError(
+                            f"{path}: {role}.{parameter} other than 1 is unsupported"
+                        )
+                try:
+                    index = texture["index"]
+                    if not isinstance(index, int) or index < 0:
+                        raise ValueError("invalid texture index")
+                    image_index = document["textures"][index]["source"]
+                    if not isinstance(image_index, int) or image_index < 0:
+                        raise ValueError("invalid image index")
+                    images.add(image_index)
+                except (KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise ConversionError(
+                        f"{path}: invalid {role} image reference"
+                    ) from exc
+            if material.get("extensions"):
+                notice(
+                    self.diagnostics,
+                    "material_approximation",
+                    "Unsupported GLTF material extensions are not preserved: "
+                    + ", ".join(sorted(material["extensions"])),
+                    str(path),
                 )
+        if document.get("samplers"):
+            notice(
+                self.diagnostics,
+                "material_approximation",
+                "GLTF sampler filtering/wrapping is not preserved; renderer defaults apply",
+                str(path),
+            )
+        if any(
+            "normalTexture" in material
+            for material in document.get("materials", [])
+        ) or any(
+            "TANGENT" in primitive.get("attributes", {})
+            for mesh in document.get("meshes", [])
+            for primitive in mesh.get("primitives", [])
+        ):
+            notice(
+                self.diagnostics,
+                "material_approximation",
+                "OBJ does not retain authored GLTF tangents; normalTexture orientation is not guaranteed even without authored tangents, because shading uses the target renderer's tangent frame",
+                str(path),
+            )
         if any(
             item.get("uri") and not item["uri"].startswith("data:")
             for group in ("buffers", "images")
@@ -320,6 +438,49 @@ class MeshExporter:
             raise ConversionError(
                 f"{path}: GLB must embed its buffers and images"
             )
+        # trimesh may silently discard images it cannot decode. Fail before loading.
+        for index in images:
+            try:
+                image = document["images"][index]
+                if "uri" in image:
+                    data = self._data_uri(image["uri"])
+                else:
+                    view = document["bufferViews"][image["bufferView"]]
+                    buffer = document["buffers"][view["buffer"]]
+                    data = (
+                        self._data_uri(buffer["uri"])
+                        if "uri" in buffer
+                        else binary
+                    )
+                    start = view.get("byteOffset", 0)
+                    data = data[start : start + view["byteLength"]]
+                with Image.open(io.BytesIO(data)) as decoded:
+                    decoded.load()
+            except (
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+                OSError,
+            ) as exc:
+                raise ConversionError(
+                    f"{path}: cannot decode material image {index}"
+                ) from exc
+
+    @staticmethod
+    def _data_uri(uri: str) -> bytes:
+        """Decode an embedded GLTF image or buffer without external resolution."""
+        header, separator, data = uri.partition(",")
+        if (
+            not separator
+            or not header.startswith("data:")
+            or not header.endswith(";base64")
+        ):
+            raise ValueError("Expected a base64 data URI")
+        try:
+            return base64.b64decode(data, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 data URI") from exc
 
     def _parts(self, mesh: trimesh.Trimesh) -> list[trimesh.Trimesh]:
         visual = mesh.visual
@@ -333,10 +494,14 @@ class MeshExporter:
                 "Mesh has multiple materials without face assignments"
             )
         parts = []
+        normals = mesh.vertex_normals
         for index in np.unique(assignments):
-            part = mesh.submesh(
-                [np.flatnonzero(assignments == index)], append=True
-            )
+            faces = np.flatnonzero(assignments == index)
+            # submesh remaps vertices in sorted source-index order but only
+            # copies face normals. Restore the matching authored vertex normals.
+            vertices = np.unique(mesh.faces[faces])
+            part = mesh.submesh([faces], append=True)
+            part.vertex_normals = normals[vertices]
             part.visual.material = visual.material.materials[index]
             parts.append(part)
         return parts
@@ -358,22 +523,9 @@ class MeshExporter:
             return None
         material = visual.material
         if isinstance(material, trimesh.visual.material.PBRMaterial):
-            rgba = material.baseColorFactor
-            rgba = (
-                np.ones(4)
-                if rgba is None
-                else np.asarray(rgba, dtype=float) / 255
-            )
-            image = material.baseColorTexture
-            notice(
-                self.diagnostics,
-                "material_approximation",
-                "Preserved base color/texture; MJCF does not reproduce the full GLTF PBR material",
-                str(path),
-            )
-        else:
-            rgba = np.asarray(material.diffuse, dtype=float) / 255
-            image = material.image
+            return self._pbr_material(mesh, path)
+        rgba = np.asarray(material.diffuse, dtype=float) / 255
+        image = material.image
         if image is not None and (
             visual.uv is None or len(visual.uv) != len(mesh.vertices)
         ):
@@ -381,6 +533,66 @@ class MeshExporter:
                 f"{path}: textured mesh requires UV coordinates"
             )
         return self.material(rgba, image)
+
+    def _pbr_material(self, mesh: trimesh.Trimesh, path: Path) -> str:
+        """Preserve core GLTF metallic-roughness properties and texture roles."""
+        material = mesh.visual.material
+        rgba = (
+            np.ones(4)
+            if material.baseColorFactor is None
+            else np.asarray(material.baseColorFactor, dtype=float) / 255
+        )
+        if material.alphaMode in (None, "OPAQUE"):
+            rgba[3] = 1.0
+        layers = {}
+        if material.baseColorTexture is not None:
+            layers["rgb"] = material.baseColorTexture.convert("RGB")
+        if material.metallicRoughnessTexture is not None:
+            packed = material.metallicRoughnessTexture.convert("RGB")
+            layers["roughness"] = packed.getchannel("G")
+            layers["metallic"] = packed.getchannel("B")
+        if material.occlusionTexture is not None:
+            layers["occlusion"] = material.occlusionTexture.convert(
+                "RGB"
+            ).getchannel("R")
+        if material.normalTexture is not None:
+            layers["normal"] = material.normalTexture.convert("RGB")
+        if layers and (
+            mesh.visual.uv is None
+            or np.shape(mesh.visual.uv) != (len(mesh.vertices), 2)
+            or not np.isfinite(mesh.visual.uv).all()
+        ):
+            raise ConversionError(
+                f"{path}: textured mesh requires finite UV coordinates"
+            )
+        unsupported = []
+        if material.emissiveTexture is not None or (
+            material.emissiveFactor is not None
+            and np.any(material.emissiveFactor)
+        ):
+            unsupported.append("emission")
+        if material.alphaMode not in (None, "OPAQUE"):
+            unsupported.append(f"alpha mode {material.alphaMode}")
+        if material.doubleSided:
+            unsupported.append("double-sided shading")
+        if unsupported:
+            notice(
+                self.diagnostics,
+                "material_approximation",
+                "Preserved core PBR properties; not reproduced: "
+                + ", ".join(unsupported),
+                str(path),
+            )
+        return self.material(
+            rgba,
+            metallic=1.0
+            if material.metallicFactor is None
+            else material.metallicFactor,
+            roughness=1.0
+            if material.roughnessFactor is None
+            else material.roughnessFactor,
+            layers=layers,
+        )
 
     @staticmethod
     def _write_obj(mesh: trimesh.Trimesh, path: Path) -> None:

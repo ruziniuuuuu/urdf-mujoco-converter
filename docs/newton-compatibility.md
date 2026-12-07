@@ -72,7 +72,9 @@ These are constraints observed at the research date, not permanent version pins.
   preserving their transforms and UVs. [OBJ conversion][obj]
 - Use ordinary 2D PNG file textures and verify diffuse texture/UV preservation.
   The exporter does not promise all texture layers or full source PBR fidelity.
-  This matches the agreed basic-appearance contract. [Known limitations][limits]
+  The converter now writes core GLB PBR layers, but preservation through the
+  downstream USD/Newton path is not covered by the Filament check.
+  [Known limitations][limits]
 - Give texture files unique basenames: the official exporter copies them into
   one texture directory using their basenames. [Texture conversion][textures]
 - Do not depend on OBJ/MTL material discovery to populate MJCF materials: material

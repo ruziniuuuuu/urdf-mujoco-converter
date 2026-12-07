@@ -255,7 +255,9 @@ def test_glb_instances_and_png_texture(tmp_path):
         (result.mjcf_path.parent / item.get("file")).is_file()
         for item in tree.findall(".//texture")
     )
-    assert any(d.code == "material_approximation" for d in result.diagnostics)
+    assert not any(
+        d.code == "material_approximation" for d in result.diagnostics
+    )
 
 
 def test_concave_collision_requires_explicit_hull(tmp_path):

@@ -109,6 +109,8 @@ visual/collision origin remains a geom transform. No surface simplification,
 recentring or implicit unit conversion is applied.
 
 Each exported OBJ contains one shape, with normals and UVs when available. A
+source's authored vertex normals are retained through scene copies and material
+partitioning; normals are generated only when the source provides none. A
 single-triangle visual is subdivided into four triangles with interpolated UVs
 and normals, preserving its surface, because MuJoCo requires four mesh vertices.
 This produces an INFO diagnostic. Visual mesh assets use `inertia="shell"` so
@@ -123,13 +125,86 @@ bridge gaps; it does not perform convex decomposition. Even files named
 
 Basic RGBA and base-color textures are retained. Textures become uniquely named
 PNG files; OBJ material-library filenames are not relied on downstream. Explicit
-URDF materials take precedence over mesh materials. GLTF PBR is approximated to
-base color/texture with a warning: metallic/roughness, normal/emissive maps,
-alpha modes and other lighting features are not reproduced. Color values follow
-the mesh loader's basic-color interpretation, not a promise of colorimetric
-identity across renderers. Mesh vertex/face colors must be uniform; varying colors
-require a baked texture. Skinning, animation, morph targets, required GLTF
-extensions, non-default UV sets and texture transforms are unsupported.
+URDF materials still replace the complete mesh material, including its PBR
+properties. No material or texture is applied to collision geoms.
+
+Static GLB core metallic-roughness materials retain:
+
+- `metallicFactor` and `roughnessFactor` as MJCF material attributes, with glTF
+  defaults of 1 when omitted. Zero remains zero. Factors multiply sampled maps.
+- Base-color textures as `layer role="rgb"`, three channels, `colorspace="sRGB"`.
+  OPAQUE materials ignore source alpha, as required by glTF.
+- The G/B channels of `metallicRoughnessTexture` as separate one-channel
+  `roughness`/`metallic` layers. Its R channel is not assumed to contain AO.
+- The R channel of `occlusionTexture` as a one-channel `occlusion` layer.
+- Normal textures as three-channel `normal` layers. Numeric maps use
+  `colorspace="linear"`; source image row order and mesh UVs are retained through
+  the existing mesh loader/OBJ path.
+
+The exporter writes explicit `nchannel` for every texture. PBR materials use
+`layer` children, never both children and the legacy `texture` attribute. All
+exported map roles require finite UV coordinates. Invalid metallic/roughness
+factors and missing or undecodable embedded material images are errors, leaving
+previous output intact. Materials with equal colors but different PBR factors
+are not merged.
+
+This is not full glTF material equivalence. Emission, MASK/BLEND alpha modes,
+double-sided shading, optional material extensions and explicit sampler settings
+are not reproduced and emit `material_approximation`. Non-default UV sets,
+texture transforms, normal scale other than 1 and occlusion strength other than 1
+are rejected. Authored glTF tangents cannot be stored in the exported OBJ.
+GLBs containing `normalTexture` or authored tangents trigger an approximation
+warning, including normal-mapped assets without `TANGENT`: retaining the image
+does not guarantee correct normal-map orientation. The tested MuJoCo 4.1
+Filament integration constructs its tangent frame from normals, rather than
+source tangents or UVs. Source vertex normals are preserved by the converter,
+but tangent-space shading equivalence is not promised. No renderer patch or
+texture rebaking is applied.
+Base-color factors still use trimesh's 8-bit RGBA representation; cross-renderer
+colorimetric identity is not promised. Mesh vertex/face colors must be uniform;
+varying colors require a baked texture. Skinning, animation, morph targets and
+required GLTF extensions remain unsupported. No new input formats are added.
+
+In particular, `KHR_materials_clearcoat` is **unsupported**: the tested MuJoCo
+3.11/4.1 material/layer interfaces cannot express the coating. Conversion names
+the ignored extension in a diagnostic; it does not approximate clearcoat by
+changing metallic or roughness. Filament itself having a clearcoat material
+model does not make it available through MuJoCo's integration.
+
+### Filament validation
+
+`just check` validates the converter with MuJoCo 3.11. Filament rendering runs in
+a separate environment; it does not change this project's dependency pin or
+add lighting/cameras to converter output. The helper creates a separate preview
+scene and checks scalar/map ablations with fixed camera, lighting and resolution:
+
+```sh
+uv run python tools/check_pbr.py prepare /tmp/pbr-fixture
+uv venv /tmp/pbr-filament
+uv pip install --python /tmp/pbr-filament/bin/python 'mujoco==4.1.0' 'Pillow==12.3.0'
+/tmp/pbr-filament/bin/python tools/check_pbr.py render \
+  /tmp/pbr-fixture/converted/preview.xml /tmp/pbr-fixture/renders
+```
+
+Use fresh output directories; the helper refuses to overwrite existing results.
+`fixture.json` records the source commit, converter versions and sample factors.
+The fixture is deterministic (no RNG or checkpoint). Keep the working-tree diff
+with the results when validating uncommitted changes. The six PNGs and
+`renders/report.json` record the full PBR scene and ablations of metallicity,
+roughness, MR maps, normal and AO. Each ablation must change at least 100 pixels
+by more than two intensity levels. This is a rendering smoke test, not a
+pixel-equivalence comparison against the source GLB renderer or a certification
+of tangent-space parity. A functioning Filament graphics backend is required.
+
+For source fidelity checks, compare raw GLB normals, UVs, material factors and
+texture channels with exported assets, and undo MuJoCo's internal mesh frame
+when comparing compiled normals. Match assets by geometry content rather than
+generated identifiers: trimesh may generate random node-name suffixes for
+multi-primitive GLBs, changing part numbering between conversions.
+
+Material changes preserve geometry, collisions, inertials and articulation, but
+change camera observations. Recheck replay for policies consuming rendered
+images. Downstream USD/Newton material preservation requires separate validation.
 
 ## Native XML configuration
 
