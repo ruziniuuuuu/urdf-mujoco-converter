@@ -31,7 +31,10 @@ output_dir/
 
 All file references in MJCF are relative and contained in this directory. Source
 meshes are not modified. Generated filenames are unique sequential names, shared
-within the conversion where possible. Output is movable without its source files.
+within the conversion where possible. Identical decoded images share one
+texture only when mode, dimensions, colorspace, channel count and all pixels
+match; material color and PBR factors remain independent. Output is movable
+without its source files.
 
 A nonempty directory is replaceable only if its metadata identifies this generator
 and the same absolute source URDF path. Never put hand-maintained files in it:

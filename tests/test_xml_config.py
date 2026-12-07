@@ -1,18 +1,24 @@
-"""Native XML behavior, scope, source authority and transactional failures."""
+"""Native XML behavior, MuJoCo 4.x features, scope, authority and failures."""
 
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 import pytest
+from conftest import (
+    INERTIA,
+    compile_mjcf,
+    scalar_robot,
+    write_config,
+    write_urdf,
+)
 from PIL import Image
-from test_conversion import config_file, scalar_robot, source
 
 from urdf_mujoco_converter import ConversionError, MjcfConfig, convert
 
 
 def test_native_sections_defaults_and_position_damping(tmp_path):
-    config = config_file(
+    config = write_config(
         tmp_path,
         """
       <compiler autolimits="true"/><option integrator="implicitfast" cone="elliptic" iterations="27" gravity="0 0 -9.8"><flag energy="enable"/></option>
@@ -26,9 +32,9 @@ def test_native_sections_defaults_and_position_damping(tmp_path):
       <keyframe><key name="rest" qpos="0 0.2 0.15"/></keyframe>""",
     )
     result = convert(
-        source(tmp_path, scalar_robot()), tmp_path / "out", config=config
+        write_urdf(tmp_path, scalar_robot()), tmp_path / "out", config=config
     )
-    model = mujoco.MjModel.from_xml_path(str(result.mjcf_path))
+    model = compile_mjcf(result.mjcf_path)
     assert (
         model.nu,
         model.nsensor,
@@ -52,6 +58,41 @@ def test_native_sections_defaults_and_position_damping(tmp_path):
     )
 
 
+def test_mujoco_4_native_features_pass_through(tmp_path):
+    """MuJoCo 4.x options, speculative contacts, plasticity and lighting."""
+    urdf = write_urdf(
+        tmp_path,
+        scalar_robot().replace(
+            INERTIA,
+            INERTIA
+            + '<collision><geometry><sphere radius=".1"/></geometry></collision>',
+        ),
+    )
+    config = write_config(
+        tmp_path,
+        """
+        <option integrator="discrete" solmix="series" fricmix="geometric">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          <body name="leader">
+            <joint name="leader" stiffness="10" springyield="0.5"/>
+            <geom name="leader_collision_0_0" castshadow="false"/>
+            <light name="spot" pos="0 0 1" softness="0.1"/>
+          </body>
+        </worldbody>""",
+    )
+    result = convert(urdf, tmp_path / "out", config=config)
+    model = compile_mjcf(result.mjcf_path)
+    assert model.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    assert model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SPECULATIVE
+    assert model.opt.solmix == mujoco.mjtSolMix.mjSOLMIX_SERIES
+    assert model.opt.fricmix == mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
+    assert model.jnt_springyield[0] == pytest.approx(0.5)
+    assert model.geom_castshadow[0] == 0
+    assert model.light_softness[0] == pytest.approx(0.1)
+
+
 def test_include_resources_are_relative_and_portable(tmp_path):
     folder = tmp_path / "config"
     folder.mkdir()
@@ -66,13 +107,13 @@ def test_include_resources_are_relative_and_portable(tmp_path):
         '<mujoco><include file="assets.xml"/><worldbody><body name="leader"><site name="s" size=".1" material="red"/></body></worldbody></mujoco>'
     )
     result = convert(
-        source(tmp_path, scalar_robot()), tmp_path / "out", config=config
+        write_urdf(tmp_path, scalar_robot()), tmp_path / "out", config=config
     )
     assert len(result.metadata["configuration"]["inputs"]) == 3
     # Loading after removing the input assets proves resource closure.
     (images / "color.png").unlink()
     (folder / "assets.xml").unlink()
-    model = mujoco.MjModel.from_xml_path(str(result.mjcf_path))
+    model = compile_mjcf(result.mjcf_path)
     assert model.ntex == 1
     assert not ET.parse(result.mjcf_path).findall(".//include")
 
@@ -93,7 +134,7 @@ def test_two_instances_remap_all_named_references(tmp_path):
         ET.SubElement(mount, "child", link=prefix + "base")
     urdf = tmp_path / "source.urdf"
     ET.ElementTree(robot).write(urdf)
-    config = config_file(
+    config = write_config(
         tmp_path,
         """<default><default class="drive"><position kp="10" dampratio="1"/></default></default>
       <worldbody><body name="leader"><joint name="leader" damping=".1"/><site name="tip" size=".01"/></body></worldbody>
@@ -109,7 +150,7 @@ def test_two_instances_remap_all_named_references(tmp_path):
             for p in ("a_", "b_")
         ],
     )
-    model = mujoco.MjModel.from_xml_path(str(result.mjcf_path))
+    model = compile_mjcf(result.mjcf_path)
     assert (model.nu, model.nsensor, model.neq) == (2, 2, 4)
     for prefix in ("a_", "b_"):
         assert model.actuator(prefix + "drive").id >= 0
@@ -130,15 +171,24 @@ def test_two_instances_remap_all_named_references(tmp_path):
         '<option gravity="0 0 0"/>',
         '<default><joint damping="1"/></default>',
     ],
+    ids=[
+        "body-outside-scope",
+        "actuator-outside-scope",
+        "sensor-outside-scope",
+        "contact-outside-scope",
+        "tendon-outside-scope",
+        "global-option-in-component",
+        "unnamed-default-in-component",
+    ],
 )
 def test_component_scope_is_enforced(tmp_path, xml):
     with pytest.raises(
         ConversionError, match="component|robot-wide|named classes"
     ):
         convert(
-            source(tmp_path, scalar_robot()),
+            write_urdf(tmp_path, scalar_robot()),
             tmp_path / "out",
-            config=MjcfConfig(config_file(tmp_path, xml), bodies=("leader",)),
+            config=MjcfConfig(write_config(tmp_path, xml), bodies=("leader",)),
         )
 
 
@@ -151,6 +201,7 @@ def test_component_scope_is_enforced(tmp_path, xml):
         '<worldbody><body name="leader"><inertial mass="3"/></body></worldbody>',
         '<compiler settotalmass="7"/>',
         '<compiler angle="degree"/>',
+        '<compiler strippath="true"/>',
         '<default><joint range="-1 1"/></default>',
         '<equality><joint name="mimic_middle" active="false"/></equality>',
         '<option integrator="typo"/>',
@@ -158,22 +209,108 @@ def test_component_scope_is_enforced(tmp_path, xml):
         '<actuator><position joint="leader" kp="nan"/></actuator>',
         '<default><equality active="false"/></default>',
         '<actuator><position name="p" joint="typo" kp="1"/></actuator>',
+        "<deformable/>",
+    ],
+    ids=[
+        "add-body",
+        "override-body-pos",
+        "override-joint-axis",
+        "add-inertial",
+        "compiler-settotalmass",
+        "compiler-angle-degree",
+        "compiler-strippath-true",
+        "default-joint-range",
+        "disable-mimic-equality",
+        "invalid-integrator",
+        "nan-timestep",
+        "nan-actuator-kp",
+        "default-equality-inactive",
+        "actuator-unknown-joint",
+        "deformable-section",
     ],
 )
 def test_failure_preserves_published_model(tmp_path, xml):
-    urdf = source(tmp_path, scalar_robot())
+    urdf = write_urdf(tmp_path, scalar_robot())
     out = tmp_path / "out"
     previous = convert(urdf, out)
     before = {p.name: p.read_bytes() for p in out.iterdir()}
     with pytest.raises(ConversionError):
-        convert(urdf, out, config=config_file(tmp_path, xml))
+        convert(urdf, out, config=write_config(tmp_path, xml))
     assert {p.name: p.read_bytes() for p in out.iterdir()} == before
     assert previous.mjcf_path.exists()
 
 
+def test_overrides_unknown_names_duplicates_and_non_xml_config(tmp_path):
+    urdf = write_urdf(tmp_path, scalar_robot())
+    for text, error in (
+        (
+            '<worldbody><body name="leader"><joint name="typo" damping="1"/></body></worldbody>',
+            "unknown",
+        ),
+        (
+            '<worldbody><body name="leader"><joint name="leader" damping="1"/><joint name="leader" damping="2"/></body></worldbody>',
+            "Duplicate",
+        ),
+        (
+            '<worldbody><body name="leader"><inertial mass="2"/></body></worldbody>',
+            "inertials",
+        ),
+    ):
+        with pytest.raises(ConversionError, match=error):
+            convert(urdf, tmp_path / "out", config=write_config(tmp_path, text))
+    with pytest.raises(ConversionError, match="XML"):
+        convert(
+            urdf, tmp_path / "out", config={"bodies": {"leader": {"mass": 2}}}
+        )
+
+
+def test_doctype_invalid_descriptor_and_cross_component_isolation(tmp_path):
+    urdf = write_urdf(tmp_path, scalar_robot())
+
+    # XML entities / DTDs are rejected.
+    dtd = tmp_path / "dtd.xml"
+    dtd.write_text(
+        '<!DOCTYPE mujoco><mujoco><option iterations="10"/></mujoco>'
+    )
+    with pytest.raises(ConversionError, match="entities/DTDs"):
+        convert(urdf, tmp_path / "out", config=dtd)
+
+    # Invalid MjcfConfig prefix / bodies types are rejected.
+    valid = write_config(tmp_path, '<option iterations="10"/>')
+    with pytest.raises(ConversionError, match="Invalid instance prefix"):
+        convert(urdf, tmp_path / "out", config=MjcfConfig(valid, prefix="1bad"))
+    with pytest.raises(ConversionError, match="tuple of URDF link names"):
+        convert(
+            urdf,
+            tmp_path / "out",
+            config=MjcfConfig(valid, bodies=["leader"]),  # type: ignore[arg-type]
+        )
+
+    # One component cannot reference another component's created object.
+    c1 = write_config(
+        tmp_path,
+        '<worldbody><body name="leader"><site name="s1" size=".01"/></body></worldbody>',
+        name="c1.xml",
+    )
+    c2 = write_config(
+        tmp_path,
+        '<sensor><framepos name="p2" objtype="site" objname="s1"/></sensor>',
+        name="c2.xml",
+    )
+    with pytest.raises(ConversionError, match="another component"):
+        convert(
+            urdf,
+            tmp_path / "out",
+            config=[
+                MjcfConfig(c1, bodies=("leader",)),
+                MjcfConfig(c2, bodies=("middle",)),
+            ],
+        )
+
+
 def test_cross_file_conflicts_and_include_cycles_fail(tmp_path):
-    config = config_file(tmp_path, '<option iterations="30"/>')
-    urdf = source(tmp_path, scalar_robot())
+    config = write_config(tmp_path, '<option iterations="30"/>')
+    urdf = write_urdf(tmp_path, scalar_robot())
     with pytest.raises(ConversionError, match="Duplicate"):
         convert(urdf, tmp_path / "out", config=[config, config])
     config.write_text('<mujoco><include file="physics.xml"/></mujoco>')
@@ -182,14 +319,12 @@ def test_cross_file_conflicts_and_include_cycles_fail(tmp_path):
 
 
 def test_shared_config_has_no_body_ownership(tmp_path):
-    urdf = source(tmp_path, scalar_robot())
-    shared = config_file(tmp_path, '<option iterations="35"/>')
+    urdf = write_urdf(tmp_path, scalar_robot())
+    shared = write_config(tmp_path, '<option iterations="35"/>')
     result = convert(
         urdf, tmp_path / "out", config=MjcfConfig(shared, bodies=())
     )
-    assert (
-        mujoco.MjModel.from_xml_path(str(result.mjcf_path)).opt.iterations == 35
-    )
+    assert compile_mjcf(result.mjcf_path).opt.iterations == 35
     shared.write_text(
         '<mujoco><worldbody><body name="leader"><joint name="leader" damping="2"/></body></worldbody></mujoco>'
     )
@@ -198,10 +333,10 @@ def test_shared_config_has_no_body_ownership(tmp_path):
 
 
 def test_shared_defaults_cannot_implicitly_change_component_physics(tmp_path):
-    config = config_file(tmp_path, '<default><joint damping="1"/></default>')
+    config = write_config(tmp_path, '<default><joint damping="1"/></default>')
     with pytest.raises(ConversionError, match="named classes"):
         convert(
-            source(tmp_path, scalar_robot()),
+            write_urdf(tmp_path, scalar_robot()),
             tmp_path / "out",
             config=MjcfConfig(config, bodies=()),
         )

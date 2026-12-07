@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import hashlib
 import io
 import json
 import struct
@@ -37,6 +38,7 @@ class MeshExporter:
         self.allow_hull = allow_hull
         self.cache: dict[tuple, list[dict[str, str]]] = {}
         self.materials: dict[tuple, str] = {}
+        self.textures: dict[tuple, str] = {}
         self.texture_count = 0
         self.mesh_count = 0
 
@@ -93,13 +95,26 @@ class MeshExporter:
                 raise ConversionError(f"Material {role} must be in [0, 1]")
         if image is not None and layers:
             raise ConversionError("Material cannot mix texture and layers")
-        # Include PBR factors so same-color plastics and metals stay distinct.
-        key = (
-            (tuple(rgba), metallic, roughness)
-            if image is None and not layers
+        legacy_texture = (
+            # Preserve the legacy RGBA PNG / RGB sampling contract for URDF/MTL.
+            self._texture(image.convert("RGBA"), "auto", nchannel=3)
+            if image is not None
             else None
         )
-        if key is not None and key in self.materials:
+        textures = {
+            role: self._texture(layer, "sRGB" if role == "rgb" else "linear")
+            for role, layer in (layers or {}).items()
+        }
+        # Include PBR factors and resolved texture identities so materials stay
+        # distinct whenever color, metallic/roughness, or image roles differ.
+        key = (
+            tuple(rgba),
+            metallic,
+            roughness,
+            legacy_texture,
+            tuple(sorted(textures.items())),
+        )
+        if key in self.materials:
             return self.materials[key]
         name = f"material_{len(self.asset.findall('material')):04d}"
         attributes = {"name": name, "rgba": fmt(rgba)}
@@ -110,20 +125,12 @@ class MeshExporter:
                 if value is not None
             }
         )
-        if image is not None:
-            # Preserve the legacy RGBA PNG / RGB sampling contract for URDF/MTL.
-            attributes["texture"] = self._texture(
-                image.convert("RGBA"), "auto", nchannel=3
-            )
-        textures = {
-            role: self._texture(image, "sRGB" if role == "rgb" else "linear")
-            for role, image in (layers or {}).items()
-        }
+        if legacy_texture is not None:
+            attributes["texture"] = legacy_texture
         node = ET.SubElement(self.asset, "material", attributes)
         for role, texture in textures.items():
             ET.SubElement(node, "layer", role=role, texture=texture)
-        if key is not None:
-            self.materials[key] = name
+        self.materials[key] = name
         return name
 
     def _texture(
@@ -134,6 +141,17 @@ class MeshExporter:
         nchannel: int | None = None,
     ) -> str:
         """Save a PNG with explicit channel count and color interpretation."""
+        channels = nchannel if nchannel is not None else len(image.getbands())
+        texture_key = (
+            image.mode,
+            image.size,
+            colorspace,
+            channels,
+            hashlib.sha256(image.tobytes()).digest(),
+        )
+        existing = self.textures.get(texture_key)
+        if existing is not None:
+            return existing
         name = f"texture_{self.texture_count:04d}"
         self.texture_count += 1
         folder = self.stage / "textures"
@@ -145,11 +163,10 @@ class MeshExporter:
             name=name,
             type="2d",
             file=f"textures/{name}.png",
-            nchannel=str(
-                nchannel if nchannel is not None else len(image.getbands())
-            ),
+            nchannel=str(channels),
             colorspace=colorspace,
         )
+        self.textures[texture_key] = name
         return name
 
     def urdf_material(self, material: ET.Element) -> str:

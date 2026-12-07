@@ -433,3 +433,40 @@ def test_pbr_does_not_change_geometry_or_dynamics(tmp_path):
         mujoco.mj_step(model, data, nstep=100)
         trajectories.append(np.concatenate((data.qpos, data.qvel)))
     np.testing.assert_array_equal(*trajectories)
+
+
+def test_pbr_texture_deduplication_preserves_colorspace_and_factors(tmp_path):
+    """Equal PBR textures share PNG storage while distinct factors stay separate."""
+    albedo = Image.new("RGB", (4, 4), (128, 128, 128))
+    normal = Image.new("RGB", (4, 4), (128, 128, 128))
+    scene = trimesh.Scene()
+    for index, metallic in enumerate((0.2, 0.8)):
+        mesh = trimesh.creation.box()
+        mesh.visual = trimesh.visual.TextureVisuals(
+            uv=np.zeros((len(mesh.vertices), 2)),
+            material=trimesh.visual.material.PBRMaterial(
+                metallicFactor=metallic,
+                roughnessFactor=0.5,
+                baseColorTexture=albedo,
+                normalTexture=normal,
+            ),
+        )
+        transform = np.eye(4)
+        transform[:3, 3] = [index * 2, 0, 0]
+        scene.add_geometry(mesh, node_name=f"part_{index}", transform=transform)
+    scene.export(tmp_path / "dedup.glb")
+    source = tmp_path / "robot.urdf"
+    source.write_text(
+        '<robot name="pbr_dedup"><link name="base"><visual><geometry>'
+        '<mesh filename="dedup.glb"/></geometry></visual></link></robot>'
+    )
+    result = convert(source, tmp_path / "out")
+    tree = ET.parse(result.mjcf_path)
+    textures = tree.findall("asset/texture")
+    materials = tree.findall("asset/material")
+    # Same pixel bytes used for sRGB rgb and linear normal must stay distinct,
+    # while both meshes reuse those two textures rather than writing four.
+    assert len(textures) == 2
+    assert {t.get("colorspace") for t in textures} == {"sRGB", "linear"}
+    assert len(materials) == 2
+    assert materials[0].get("metallic") != materials[1].get("metallic")

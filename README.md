@@ -5,7 +5,7 @@ Preserves fixed frames, explicit inertials, scalar joints and mimic chains.
 Requires Python 3.11+.
 
 ```bash
-uvx --from urdf-mujoco-converter==0.1.0 urdf-mujoco-converter \
+uvx --from urdf-mujoco-converter==0.2.0 urdf-mujoco-converter \
   robot.urdf output/robot --package robot_description=/path/to/robot_description \
   --config physics.xml
 ```
@@ -13,7 +13,7 @@ uvx --from urdf-mujoco-converter==0.1.0 urdf-mujoco-converter \
 `uvx` installs the released tool in uv's cache; no project virtual environment or
 source checkout is needed. Omit `--config` when no additional MJCF parameters are
 required. Repeat it to compose native XML files. For a persistent CLI installation,
-use `uv tool install urdf-mujoco-converter==0.1.0`.
+use `uv tool install urdf-mujoco-converter==0.2.0`.
 
 ```python
 from urdf_mujoco_converter import convert
